@@ -70,9 +70,21 @@ The read itself is still visible, from the other sensor: `edrpm.dll` hooks `NtRe
 
 Two more details on the same path. Repeated opens of one target by one initiator are collapsed: after an event is sent, further opens within 60 seconds are dropped (`c_nOpenProcessRepeatTimeout`, `libsysmon/inc/edrdrvapi.hpp:486`, applied in `objmon.cpp:283-300`). And the pre-operation handler uses a wider mask that does include `VM_READ`, but only for self-defence: it strips those rights from handles aimed at the EDR's own protected processes (`objmon.cpp:183-212`), with exemptions for parent-to-child opens, trusted initiators and `csrss`.
 
-## From kernel to user mode: why the heavy work happens up top
+## From kernel to user mode: the pipe and what it drops
 
-The driver collects raw events and passes them to the user-mode agent over a communication channel rather than deciding guilt in the kernel. The agent enriches each event, correlates it with the ones around it, applies detection logic, and forwards the result to a console or a SIEM. The kernel side collects, the user-mode side decides.
+The driver collects raw events and passes them to the user-mode service rather than deciding guilt in the kernel. The service enriches each event, correlates it with the ones around it, applies detection logic, and forwards the result to a console or a SIEM. The kernel side collects, the user-mode side decides.
+
+The pipe itself is a filter communication port named by a GUID (`CMD_EDRDRV_FLTPORT_NAME`, `libsysmon/inc/edrdrvapi.hpp:60`). On the kernel side events wait in a ring buffer of 16,384 slots (`c_MaxMessageCount = 0x4000`, `edrdrv/src/fltport.cpp:39`) under a separate byte limit from config, and a worker thread drains it with `FltSendMessage` on a 2 second timeout (`c_nSendMsgTimeout`, `edrdrvapi.hpp:477`). Events are serialised in the project's own compact binary format (`lbvs`), with the field ids listed in `edrdrvapi.hpp:94-121`.
+
+What happens under pressure is spelled out in `pushBack` (`fltport.cpp:152-180`): when the next slot would overwrite the head, or the byte limit is reached, the call returns `STATUS_QUEUE_LIMIT_EXEEDED` and the event is gone. The warning is logged once. If the service disconnects, the sender stops (`fltport.cpp:445-447`) and the buffer fills until it starts dropping. So a period with the service down is a gap in the record, and nothing in the driver re-reads what it missed. The reason that gap is hard to create on purpose is the next section.
+
+## Self-defence
+
+Unless `DisableSelfProtection` is set in the driver config (field 0 in `ConfigField`), `DriverEntry` saves the unload routine and then sets `DriverUnload` to `nullptr` (`edrdrv/src/edrdrv.cpp:190-192`). Windows will not unload a driver that has no unload routine, so stopping `edrdrv.sys` with `sc stop` fails.
+
+Each filter also enforces rules for the agent's own files, keys and processes. The minifilter's `preCreate` completes a protected open with `STATUS_ACCESS_DENIED` before it reaches the file system (`edrdrv/src/filemon.cpp:976-996`). The registry callback returns `STATUS_ACCESS_DENIED` from `RegNtPreSetValueKey` and `RegNtPreCreateKeyEx` for protected keys (`edrdrv/src/regmon.cpp:1300-1332`). The handle callback strips access from handles aimed at protected processes, as described in the lsass section.
+
+Processes carry four options, each settable by rule lists loaded from config: trusted, protected, injectable and send-events (`ProcessOption` in `edrdrv/src/procmon.cpp`, rules loaded at lines 1426-1429). A process with send-events off produces no `ProcessCreate` or `ProcessDelete` at all (`procmon.cpp:1344` and `1385`, via `isProcessInWhiteList`), and pids below 4 never do (`cmdedr_isProcessInWhiteList`, near line 1490). On a host running this agent those rule lists would be the first thing I read, because they define which processes are blind spots by design.
 
 ## Behaviour versus signature
 
@@ -89,6 +101,7 @@ The reason this was worth my time, written as a small table from the attacker's 
 | Office document launches PowerShell | process creation (parent and child) | T1059 |
 | Inject a thread into another process | handle operations, if the handle asked for write-class access | T1055 |
 | Load a malicious or unsigned driver | no raw event in this agent | T1014 / T1068 |
+| Stop the agent to go dark | the driver refuses to unload; the service can be stopped, after which the kernel queue fills and drops events | T1562.001 |
 | Add a Run key for persistence | registry | T1547.001 |
 | Open a handle to `lsass.exe` with `VM_READ` and dump it | no kernel event (see the lsass section); `PROCMON_PROCESS_MEMORY_READ` from the user-mode hook, if the dumping process was injected and the hook is intact | T1003.001 |
 
