@@ -8,15 +8,22 @@ Everything below refers to the `edrav2` tree at commit `30b36f2` (23 May 2026). 
 
 ## The two halves: kernel and user mode
 
-Windows separates privileged code (kernel mode, ring 0) from normal programs (user mode). OpenEDR has a component in each, and the split is deliberate.
+Windows separates privileged code (kernel mode, ring 0) from normal programs (user mode). OpenEDR has a component in each, plus a third piece it injects into every process, and the split is deliberate.
 
 ```
-   kernel mode                          user mode
- +-------------------+   events       +---------------------+      +-----------+
- |  edrdrv.sys       | ------------>  |  edrsvc.exe         | ---> |  console  |
- |  (the sensors)    |  via a comms   |  (correlation,      |      |  or SIEM  |
- |  kernel callbacks |  channel       |   detection logic)  |      +-----------+
- +-------------------+                +---------------------+
+   kernel mode                              user mode
+ +----------------------+   filter port   +-----------------------+      +-----------+
+ |  edrdrv.sys          | --------------> |  edrsvc.exe           | ---> |  console  |
+ |  process, registry,  |  (ring buffer)  |  enrich, filter,      |      |  or SIEM  |
+ |  handle, file sensors|                 |  policy, output       |      +-----------+
+ +----------------------+                 +-----------------------+
+           |  APC injection on image load            ^
+           v                                         |  second port
+ +----------------------+                            |
+ |  edrpm.dll inside    | ---------------------------+
+ |  each user process:  |  API hook events
+ |  Detours hooks       |
+ +----------------------+
 ```
 
 The driver sits in the kernel because that is where it can see process, registry, handle and file activity that user-mode malware tries to hide. The heavy analysis lives in user mode because a fault in kernel code is a bug check (the blue screen), so the kernel side stays small and careful and ships raw events upward.
@@ -86,6 +93,22 @@ Each filter also enforces rules for the agent's own files, keys and processes. T
 
 Processes carry four options, each settable by rule lists loaded from config: trusted, protected, injectable and send-events (`ProcessOption` in `edrdrv/src/procmon.cpp`, rules loaded at lines 1426-1429). A process with send-events off produces no `ProcessCreate` or `ProcessDelete` at all (`procmon.cpp:1344` and `1385`, via `isProcessInWhiteList`), and pids below 4 never do (`cmdedr_isProcessInWhiteList`, near line 1490). On a host running this agent those rule lists would be the first thing I read, because they define which processes are blind spots by design.
 
+## User mode: enrichment, lanes and the policy language
+
+`edrsvc.exe` receives the raw events and runs them through a chain wired up in `edrsvc/data/edrsvc.cfg`. The parts I read closely:
+
+The enricher (`libedr/src/eventenricher.cpp`) attaches process, user, token and file details to each event. For a `ProcessCreate` whose command line names an interpreter (`cmd.exe`, `powershell.exe`, `powershell_ise.exe`, `python.exe`, `py.exe`) it extracts the script path from the command line, reads that file from disk and attaches it as `scriptContent`. An inline command (`powershell -enc ...` or `-c ...`) has no file, so the field stays empty and the command line is the only thing left to inspect.
+
+Enrichment that touches disk or the network runs on slower lanes (`Fast`, `SlowLocalFS`, `SlowNetwork` in `libedr/inc/lane.hpp`), so a stalled lookup does not hold up the fast path.
+
+Detection logic is data. A policy is JSON (`libedr/src/policy_v2.cpp`, with a realistic sample in `libedr/test/test_policy_v2.cpp`): a `version`, a `name`, a `group` of `patternsMatching` or `eventsMatching`, `constants`, `variables` built from event fields such as `@event.process.id` and `@event.file.rawHash`, and `chains` of rules. A rule holds a `condition` tree of `$operation` nodes (`and`, `equal`, `has`, `not` and others) and a `createEvent` block that emits a mid-level event such as `MLE_FILE_COPY_TO_USB` when the condition holds. Stateful matching uses named baskets with a lifetime, which is how "the same process read a file with hash X and later wrote a file with hash X on a removable volume" becomes one event.
+
+That rule is also why the minifilter hashes file content. `_updateHashOnPostOp` (`edrdrv/src/filemon.cpp`, from line 788) feeds every read and write buffer, including MDL chains, into a running hash per open handle, for files between 1 byte and 85 MB (`edrdrvapi.hpp:483-484`), and ships it as `FileRawHash`. Copy detection without a content hash would be guesswork.
+
+Registry value data is shipped selectively. By default only `REG_SZ`, `REG_EXPAND_SZ`, `REG_DWORD`, `REG_DWORD_BIG_ENDIAN`, `REG_MULTI_SZ` and `REG_QWORD` values are sent, and nothing of 64 KB or more (`edrdrvapi.hpp:478-481`). `RegNtPostSetValueKey` returns before sending for any other type (`edrdrv/src/regmon.cpp:1397-1403`), so a `REG_BINARY` blob written for persistence raises no `RegistryValueSet` event in the default configuration.
+
+Network parsing in user mode (`libnetmon`) understands DNS, HTTP and FTP (`AppProtocol` in `libedr/inc/events.hpp`). A TLS session is a connection record and nothing more.
+
 ## Behaviour versus signature
 
 Traditional antivirus matches a file against a database of known-bad hashes and byte patterns. It is fast and precise on known samples and blind to new or fileless ones, and repacking a file defeats it.
@@ -94,16 +117,21 @@ An EDR watches what a process does. "A process opened a handle to lsass and read
 
 ## Mapping an attack to the telemetry it leaves
 
-The reason this was worth my time, written as a small table from the attacker's side to the sensor that records it.
+The reason this was worth my time, written as a table from the attacker's side to the sensor that records it. "Kernel" means one of the `edrdrv.sys` callbacks; "hook" means the Detours hook inside the acting process.
 
-| Attacker action | Sensor that records it | MITRE technique |
+| Attacker action | What records it in OpenEDR | MITRE technique |
 |---|---|---|
-| Office document launches PowerShell | process creation (parent and child) | T1059 |
-| Inject a thread into another process | handle operations, if the handle asked for write-class access | T1055 |
-| Load a malicious or unsigned driver | no raw event in this agent | T1014 / T1068 |
+| Office document launches PowerShell with a script file | kernel `ProcessCreate` with parent and command line, plus `scriptContent` added by the enricher | T1059.001 |
+| Same, with an inline encoded command | kernel `ProcessCreate` only; the command line is the evidence | T1059.001, T1027 |
+| Spoof the parent PID | kernel `ProcessCreate` carries `ProcessCreatorPid` when creator and parent differ | T1134.004 |
+| Write shellcode into another process | hook `PROCMON_PROCESS_MEMORY_WRITE` from `NtWriteVirtualMemory`; kernel `ProcessOpen` if the handle asked for `VM_WRITE` or `CREATE_THREAD` | T1055 |
+| Load an unsigned driver | no raw event in this agent; the image-load callback only drives injection | T1014, T1068 |
+| Add a Run key (`REG_SZ`) | kernel `RegistryValueSet` with the value data | T1547.001 |
+| Store a payload in a `REG_BINARY` value | no event in the default configuration (value type filter) | T1112 |
+| Open `lsass.exe` with `VM_READ` and dump it | no kernel event (see the lsass section); hook `PROCMON_PROCESS_MEMORY_READ`, if the dumping process was injected and the hook is intact | T1003.001 |
+| Install a low-level keyboard hook | hook `PROCMON_API_SET_WINDOWS_HOOK` with `WH_KEYBOARD_LL` and the module path | T1056.001 |
+| Copy a file to a USB stick | two kernel file events joined by `FileRawHash` into `MLE_FILE_COPY_TO_USB` by a pattern policy | T1052.001 |
 | Stop the agent to go dark | the driver refuses to unload; the service can be stopped, after which the kernel queue fills and drops events | T1562.001 |
-| Add a Run key for persistence | registry | T1547.001 |
-| Open a handle to `lsass.exe` with `VM_READ` and dump it | no kernel event (see the lsass section); `PROCMON_PROCESS_MEMORY_READ` from the user-mode hook, if the dumping process was injected and the hook is intact | T1003.001 |
 
 ## What I took from this
 
