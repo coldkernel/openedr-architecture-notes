@@ -48,7 +48,7 @@ Process creation is the backbone of the timeline, since almost every action star
 
 ## The second sensor: a DLL injected into every process
 
-The driver does not only watch from the kernel. On every image load it queues a kernel APC that loads `edrpm.dll` into the new process (`edrdrv/src/dllinj.cpp:382` selects `eInjectorType::ApcInjector`; the inject flags at line 261 cover system processes, store apps and all sessions). Signature verification of the DLL before injection is optional (`enableInjectedDllVerification`, line 333). Processes that Windows marks protected (PPL, `procmon.cpp:721-727`) and processes the driver classes as system-like (lines 698-702) are skipped, since a protected process rejects an ordinary DLL.
+The driver also plants a sensor in user mode. On every image load it queues a kernel APC that loads `edrpm.dll` into the new process (`edrdrv/src/dllinj.cpp:382` selects `eInjectorType::ApcInjector`; the inject flags at line 261 cover system processes, store apps and all sessions). Signature verification of the DLL before injection is optional (`enableInjectedDllVerification`, line 333). Processes that Windows marks protected (PPL, `procmon.cpp:721-727`) and processes the driver classes as system-like (lines 698-702) are skipped, since a protected process rejects an ordinary DLL.
 
 Inside the process, `edrpm.dll` installs Microsoft Detours hooks (`edrpm/src/hookapi.cpp`, `DetourAttach`) on a list of APIs and reports each call back to the service through a second filter port. These hooks are the sensor for spyware behaviour, which the kernel callbacks cannot see:
 
