@@ -39,6 +39,27 @@ A first version of these notes listed image load and thread creation as sensors 
 
 Process creation is the backbone of the timeline, since almost every action starts a process. One field I like from the attacker's side: `ProcessCreatorPid` is only written when the process that called `CreateProcess` differs from the parent that Windows records (`procmon.cpp:1232-1233`). That inequality is what parent-PID spoofing produces, so the driver ships the exact evidence of the trick without naming it.
 
+## The second sensor: a DLL injected into every process
+
+The driver does not only watch from the kernel. On every image load it queues a kernel APC that loads `edrpm.dll` into the new process (`edrdrv/src/dllinj.cpp:382` selects `eInjectorType::ApcInjector`; the inject flags at line 261 cover system processes, store apps and all sessions). Signature verification of the DLL before injection is optional (`enableInjectedDllVerification`, line 333). Processes that Windows marks protected (PPL, `procmon.cpp:721-727`) and processes the driver classes as system-like (lines 698-702) are skipped, since a protected process rejects an ordinary DLL.
+
+Inside the process, `edrpm.dll` installs Microsoft Detours hooks (`edrpm/src/hookapi.cpp`, `DetourAttach`) on a list of APIs and reports each call back to the service through a second filter port. These hooks are the sensor for spyware behaviour, which the kernel callbacks cannot see:
+
+| Hooked API, in the calling process | Raw event `edrpm.dll` sends |
+|---|---|
+| `NtReadVirtualMemory`, `NtWriteVirtualMemory` aimed at another process (`edrpm/src/process.cpp`) | `PROCMON_PROCESS_MEMORY_READ`, `PROCMON_PROCESS_MEMORY_WRITE`, with the target pid |
+| `SetWindowsHookExA/W` with a module (`edrpm/src/keyboard.cpp:33-45`) | `PROCMON_API_SET_WINDOWS_HOOK`, with the hook type named (`WH_KEYBOARD_LL`, `WH_MOUSE_LL` and the rest) and the module path |
+| `GetKeyboardState`, `GetKeyState`, `GetAsyncKeyState`, `RegisterRawInputDevices`, `RegisterHotKey` | `PROCMON_API_GET_KEYBOARD_STATE`, `PROCMON_API_GET_KEY_STATE`, `PROCMON_API_REGISTER_RAW_INPUT_DEVICES`, `PROCMON_API_REGISTER_HOT_KEY` |
+| `BitBlt`, `MaskBlt`, `PlgBlt`, `StretchBlt` (`edrpm/src/screen.cpp`) | `PROCMON_COPY_WINDOW_BITMAP` |
+| `waveInOpen`, audio endpoint enumeration through `CoCreateInstance` (`edrpm/src/microphone.cpp`) | `PROCMON_API_WAVE_IN_OPEN`, `PROCMON_API_ENUM_AUDIO_ENDPOINTS` |
+| `GetClipboardData`, `SetClipboardViewer` | `PROCMON_API_GET_CLIPBOARD_DATA`, `PROCMON_API_SET_CLIPBOARD_VIEWER` |
+| `SendInput`, `keybd_event`, `mouse_event`, `BlockInput`, `ClipCursor` | `PROCMON_API_SEND_INPUT`, `PROCMON_API_KEYBD_EVENT`, `PROCMON_API_MOUSE_EVENT`, `PROCMON_API_BLOCK_INPUT`, `PROCMON_API_CLIP_CURSOR` |
+| `ImpersonateNamedPipeClient`, `NtSetInformationThread` with a token, `CreateProcessWithLogonW`, `LsaLogonUser` | `PROCMON_PIPE_IMPERSONATION`, `PROCMON_THREAD_IMPERSONATION`, `PROCMON_INTERACTIVE_LOGON` |
+
+`libprocmon` maps these onto the agent's event ids in `libcore/inc/events.hpp`: `LLE_PROCESS_MEMORY_READ` and `WRITE`, `LLE_WINDOW_PROC_GLOBAL_HOOK`, `LLE_KEYBOARD_GLOBAL_READ` and `WRITE`, `LLE_CLIPBOARD_READ`, `LLE_MICROPHONE_ENUM` and `READ`, `LLE_WINDOW_DATA_READ`, `LLE_USER_IMPERSONATION`, `LLE_USER_LOGON`. The same file lists raw disk, volume and device write access and symbolic link creation, which the hooks on `NtCreateFile` and `NtCreateSymbolicLinkObject` feed.
+
+From the attacker's side this layer is the weak one, and the design makes that plain: the hooks live in the attacked process's own address space. A direct syscall skips the Detours trampoline, a fresh copy of `ntdll.dll` mapped from disk has no hooks in it, and a process the driver never injected reports nothing. The kernel sensors do not have this problem, which is why it matters which of the two records a given technique.
+
 ## From kernel to user mode: why the heavy work happens up top
 
 The driver collects raw events and passes them to the user-mode agent over a communication channel rather than deciding guilt in the kernel. The agent enriches each event, correlates it with the ones around it, applies detection logic, and forwards the result to a console or a SIEM. The kernel side collects, the user-mode side decides.
@@ -79,6 +100,7 @@ Every line number above was taken that way at commit `30b36f203afbe5106c61812832
 
 - OpenEDR source: [github.com/ComodoSecurity/openedr](https://github.com/ComodoSecurity/openedr)
 - Microsoft documentation for each registration: [PsSetCreateProcessNotifyRoutineEx](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreateprocessnotifyroutineex), [PsSetLoadImageNotifyRoutine](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetloadimagenotifyroutine), [PsSetCreateThreadNotifyRoutine](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/nf-ntddk-pssetcreatethreadnotifyroutine), [CmRegisterCallbackEx](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-cmregistercallbackex), [ObRegisterCallbacks](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-obregistercallbacks), [FltRegisterFilter](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/fltkernel/nf-fltkernel-fltregisterfilter)
+- Microsoft Detours, the hooking library `edrpm.dll` is built on: [github.com/microsoft/Detours](https://github.com/microsoft/Detours)
 - MITRE ATT&CK: [attack.mitre.org](https://attack.mitre.org/)
 - The runnable detection lab these notes fed into: [github.com/coldkernel/web-rce-detection-lab](https://github.com/coldkernel/web-rce-detection-lab)
 
