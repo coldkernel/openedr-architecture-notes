@@ -60,6 +60,16 @@ Inside the process, `edrpm.dll` installs Microsoft Detours hooks (`edrpm/src/hoo
 
 From the attacker's side this layer is the weak one, and the design makes that plain: the hooks live in the attacked process's own address space. A direct syscall skips the Detours trampoline, a fresh copy of `ntdll.dll` mapped from disk has no hooks in it, and a process the driver never injected reports nothing. The kernel sensors do not have this problem, which is why it matters which of the two records a given technique.
 
+## The lsass case, read properly
+
+My first draft said that reading `lsass.exe` memory shows up in the handle callback. The source says something narrower.
+
+The post-operation handler in `edrdrv/src/objmon.cpp` (lines 265-277) decides whether a successful handle open becomes a `ProcessOpen` event by testing the granted access against a mask, and `PROCESS_VM_READ` is commented out of that mask, together with `PROCESS_DUP_HANDLE` and `PROCESS_QUERY_INFORMATION`. The comment above it reads "All but querying information". So a handle to `lsass` opened with `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`, which is what a minidump needs, produces no kernel event in this build. Opens that ask for `PROCESS_VM_WRITE`, `PROCESS_CREATE_THREAD`, `PROCESS_TERMINATE` or `PROCESS_SUSPEND_RESUME` do.
+
+The read itself is still visible, from the other sensor: `edrpm.dll` hooks `NtReadVirtualMemory` in the reading process and emits `PROCMON_PROCESS_MEMORY_READ` with the target pid (`edrpm/src/process.cpp`). That moves credential dumping from the kernel sensor to the user-mode hook, with the bypass surface described above. Whether a shipped policy then raises an alert on that event I could not check; the repository does not include the production policy files.
+
+Two more details on the same path. Repeated opens of one target by one initiator are collapsed: after an event is sent, further opens within 60 seconds are dropped (`c_nOpenProcessRepeatTimeout`, `libsysmon/inc/edrdrvapi.hpp:486`, applied in `objmon.cpp:283-300`). And the pre-operation handler uses a wider mask that does include `VM_READ`, but only for self-defence: it strips those rights from handles aimed at the EDR's own protected processes (`objmon.cpp:183-212`), with exemptions for parent-to-child opens, trusted initiators and `csrss`.
+
 ## From kernel to user mode: why the heavy work happens up top
 
 The driver collects raw events and passes them to the user-mode agent over a communication channel rather than deciding guilt in the kernel. The agent enriches each event, correlates it with the ones around it, applies detection logic, and forwards the result to a console or a SIEM. The kernel side collects, the user-mode side decides.
@@ -80,11 +90,11 @@ The reason this was worth my time, written as a small table from the attacker's 
 | Inject a thread into another process | handle operations, if the handle asked for write-class access | T1055 |
 | Load a malicious or unsigned driver | no raw event in this agent | T1014 / T1068 |
 | Add a Run key for persistence | registry | T1547.001 |
-| Open a handle to `lsass.exe` and read memory | handle operations | T1003.001 |
+| Open a handle to `lsass.exe` with `VM_READ` and dump it | no kernel event (see the lsass section); `PROCMON_PROCESS_MEMORY_READ` from the user-mode hook, if the dumping process was injected and the hook is intact | T1003.001 |
 
 ## What I took from this
 
-Every offensive technique I use leaves a specific trace, and the trace is usually earlier and louder than I would like. Reading an EDR from the inside made my own attacks legible to me: I can now point at the exact event a defender would alert on, which is as useful for writing detections as it is for testing them.
+Every offensive technique I use leaves a specific trace, and reading this driver told me which sensor holds it. The split that matters is kernel versus injected DLL. Process creation, registry writes, handle opens with write-class access and file activity are recorded from the kernel, and I cannot reach those from user mode. Memory reads, keyboard and screen APIs are recorded by code running inside my own process, which is a different problem for the defender. The detail that surprised me most is a commented-out flag, `/*PROCESS_VM_READ |*/`, that moves credential dumping from the first category to the second. I would not have found that in documentation, and I can now point at the exact event a defender would alert on, which is as useful for writing detections as for testing them.
 
 ## Checking these notes
 
